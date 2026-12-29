@@ -62,4 +62,11 @@ docker compose -f "$COMPOSE_FILE" exec -T spotweb sh -c '
     php -r "require \"vendor/autoload.php\"; require \"lib/services/Nntp/Services_Nntp_ClientPool.php\"; exit(count(Services_Nntp_FallbackServers::slots(null)) === Services_Nntp_FallbackServers::MaxServers ? 0 : 1);"
 ' || { echo "fallback newsserver patch missing"; exit 1; }
 
+echo "Verifying the spotter list patch is in place"
+docker compose -f "$COMPOSE_FILE" exec -T spotweb sh -c '
+    cd /var/www/spotweb &&
+    grep -q "gbl.spotterid IS NULL" lib/dao/Mysql/Dao_Mysql_Spot.php &&
+    grep -q "\[.spotterid., .reversestamp.\]" lib/dbstruct/SpotStruct_abs.php
+' || { echo "spotter list patch missing"; exit 1; }
+
 echo "Smoke test passed"

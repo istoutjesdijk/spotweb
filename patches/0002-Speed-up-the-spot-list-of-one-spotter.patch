@@ -1,0 +1,173 @@
+From c5a0320346d3e35f7210db55fbdf904c06426f33 Mon Sep 17 00:00:00 2001
+From: Ide Stoutjesdijk <8897895+istoutjesdijk@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 21:37:28 +0100
+Subject: [PATCH] Speed up the spot list of one spotter
+
+Filtering on a spotter, sorted by date, read and sorted all spots of
+that spotter to show a single page. For a spotter with thousands of
+spots that takes seconds when the rows aren't cached.
+
+- idx_spots_5 now also holds the date, so the newest spots of a
+  spotter come straight from the index.
+- On MySQL/MariaDB the user's own and the global blacklist are separate
+  joins. As one join with an OR, MariaDB used a join buffer, which loses
+  the index order and made it sort all spots anyway.
+---
+ lib/dao/Mysql/Dao_Mysql_Spot.php             | 10 +++-
+ lib/dbstruct/SpotStruct_abs.php              |  4 +-
+ tests/Dao/DaoMysqlSpotBlacklistQueryTest.php | 31 +++++++++++++
+ tests/Dao/SpotStatisticsQueriesTestCase.php  | 48 ++++++++++++++++++++
+ 4 files changed, 90 insertions(+), 3 deletions(-)
+ create mode 100644 tests/Dao/DaoMysqlSpotBlacklistQueryTest.php
+
+diff --git a/lib/dao/Mysql/Dao_Mysql_Spot.php b/lib/dao/Mysql/Dao_Mysql_Spot.php
+index 5408d41..c71a3fa 100644
+--- a/lib/dao/Mysql/Dao_Mysql_Spot.php
++++ b/lib/dao/Mysql/Dao_Mysql_Spot.php
+@@ -174,6 +174,11 @@ class Dao_Mysql_Spot extends Dao_Base_Spot
+         } // else
+ 
+         /*
++         * The user's own blacklist (bl) and the global one (gbl) are separate joins, so each
++         * is a lookup of at most one row. As one join with an OR, MariaDB uses a join buffer
++         * when filtering on a spotter, which loses the index order: it then reads and sorts
++         * all spots of that spotter.
++         *
+          * Run the query with a limit always increased by one. this allows us to
+          * check whether any more results are available
+          */
+@@ -208,10 +213,11 @@ class Dao_Mysql_Spot extends Dao_Base_Spot
+                                     $additionalJoinList.
+                                     $spotStateJoin.
+                                   'LEFT JOIN spotsfull AS f FORCE INDEX FOR JOIN (idx_spotsfull_1) ON (s.messageid = f.messageid)
+-									 LEFT JOIN spotteridblacklist as bl FORCE INDEX FOR JOIN (idx_spotteridblacklist_1) ON ((bl.spotterid = s.spotterid) AND ((bl.ouruserid = '.$userId.') OR (bl.ouruserid = -1)) AND (bl.idtype = 1))
++									 LEFT JOIN spotteridblacklist as bl FORCE INDEX FOR JOIN (idx_spotteridblacklist_1) ON ((bl.spotterid = s.spotterid) AND (bl.ouruserid = '.$userId.') AND (bl.idtype = 1))
++									 LEFT JOIN spotteridblacklist as gbl FORCE INDEX FOR JOIN (idx_spotteridblacklist_1) ON ((gbl.spotterid = s.spotterid) AND (gbl.ouruserid = -1) AND (gbl.idtype = 1))
+ 									 LEFT JOIN spotteridblacklist AS wl FORCE INDEX FOR JOIN (idx_spotteridblacklist_1) ON ((wl.spotterid = s.spotterid) AND ((wl.ouruserid = '.$userId.") AND (wl.idtype = 2)))
+ 									 LEFT JOIN spotteridblacklist AS gwl FORCE INDEX FOR JOIN (idx_spotteridblacklist_1) ON ((gwl.spotterid = s.spotterid) AND ((gwl.ouruserid = -1) AND (gwl.idtype = 2))) \n ".
+-                                    $criteriaFilter.'
++                                    $criteriaFilter.' AND (gbl.spotterid IS NULL)
+ 									 ORDER BY '.$sortList.
+                                   ' LIMIT '.(int) ($limit + 1).' OFFSET '.(int) $offset;
+ 
+diff --git a/lib/dbstruct/SpotStruct_abs.php b/lib/dbstruct/SpotStruct_abs.php
+index 251306e..1682049 100644
+--- a/lib/dbstruct/SpotStruct_abs.php
++++ b/lib/dbstruct/SpotStruct_abs.php
+@@ -740,7 +740,9 @@ abstract class SpotStruct_abs
+         $this->validateIndex('idx_spots_2', '', 'spots', ['stamp']);
+         $this->validateIndex('idx_spots_3', '', 'spots', ['reversestamp']);
+         $this->validateIndex('idx_spots_4', '', 'spots', ['subcata', 'subcatb', 'subcatc', 'subcatd', 'subcatz']);
+-        $this->validateIndex('idx_spots_5', '', 'spots', ['spotterid']);
++        // The spots of one spotter sorted by date: without the date, all spots of that spotter
++        // are read and sorted for a single page of results
++        $this->validateIndex('idx_spots_5', '', 'spots', ['spotterid', 'reversestamp']);
+         // A category filter sorted by date: without this, a small category scans the date
+         // index through (almost) all spots before it finds a page of results
+         $this->validateIndex('idx_spots_6', '', 'spots', ['category', 'subcata', 'subcatz', 'reversestamp']);
+diff --git a/tests/Dao/DaoMysqlSpotBlacklistQueryTest.php b/tests/Dao/DaoMysqlSpotBlacklistQueryTest.php
+new file mode 100644
+index 0000000..3f5d9fc
+--- /dev/null
++++ b/tests/Dao/DaoMysqlSpotBlacklistQueryTest.php
+@@ -0,0 +1,31 @@
++<?php
++
++use PHPUnit\Framework\TestCase;
++
++class DaoMysqlSpotBlacklistQueryTest extends TestCase
++{
++    public function testOwnAndGlobalBlacklistAreSeparateJoins()
++    {
++        $database = $this->getMockForAbstractClass(dbeng_abs::class);
++        $database->method('safe')->willReturnCallback(function ($value) {
++            return (string) $value;
++        });
++
++        $dao = new Dao_Mysql_Spot($database);
++        $query = $dao->getQuerystr(
++            '',
++            '',
++            '',
++            7,
++            " WHERE (bl.spotterid IS NULL) AND (s.spotterid = 'abc')",
++            's.reversestamp ASC',
++            25,
++            0
++        );
++
++        $this->assertStringContainsString('(bl.ouruserid = 7) AND (bl.idtype = 1)', $query);
++        $this->assertStringContainsString('(gbl.ouruserid = -1) AND (gbl.idtype = 1)', $query);
++        $this->assertStringContainsString("(s.spotterid = 'abc') AND (gbl.spotterid IS NULL)", $query);
++        $this->assertStringNotContainsString(' OR ', $query);
++    }
++}
+diff --git a/tests/Dao/SpotStatisticsQueriesTestCase.php b/tests/Dao/SpotStatisticsQueriesTestCase.php
+index bd486ed..2978b87 100644
+--- a/tests/Dao/SpotStatisticsQueriesTestCase.php
++++ b/tests/Dao/SpotStatisticsQueriesTestCase.php
+@@ -281,6 +281,43 @@ abstract class SpotStatisticsQueriesTestCase extends TestCase
+         }
+     }
+ 
++    // getSpots leaves out spotters on the user's own and on the global blacklist, newest spot first
++    public function testSpotListLeavesOutBlacklistedSpotters()
++    {
++        $db = $this->db();
++        $dao = $this->spotDao($db);
++        $list = function ($userId, $spotterId) use ($dao) {
++            $spots = $dao->getSpots($userId, 0, 5, [
++                'filter'           => "(s.spotterid = '".$spotterId."')",
++                'additionalFields' => [],
++                'additionalTables' => [],
++                'additionalJoins'  => [],
++                'sortFields'       => [['field' => 's.stamp', 'direction' => 'DESC']],
++            ]);
++
++            return array_column($spots['list'], 'messageid');
++        };
++
++        try {
++            foreach (['statbad', 'statown', 'statgood', 'statgood'] as $i => $spotterId) {
++                $db->rawExec("UPDATE spots SET spotterid = '".$spotterId."' WHERE messageid = 'stat".$i."@test'");
++            }
++            foreach ([['statbad', -1, 1], ['statown', 7, 1], ['statgood', -1, 2]] as $entry) {
++                $db->rawExec(
++                    'INSERT INTO spotteridblacklist(spotterid, ouruserid, idtype, origin, doubled)
++                     VALUES('."'".$entry[0]."', ".$entry[1].', '.$entry[2].", 'test', FALSE)"
++                );
++            }
++
++            $this->assertSame([], $list(7, 'statbad'));
++            $this->assertSame([], $list(7, 'statown'));
++            $this->assertSame(['stat1@test'], $list(8, 'statown'));
++            $this->assertSame(['stat3@test', 'stat2@test'], $list(7, 'statgood'));
++        } finally {
++            $db->rawExec("DELETE FROM spotteridblacklist WHERE spotterid IN ('statbad', 'statown', 'statgood')");
++        }
++    }
++
+     // The index that lets a category count read only the index, after updateSchema
+     public function testCategoryCountIndexExists()
+     {
+@@ -292,6 +329,17 @@ abstract class SpotStatisticsQueriesTestCase extends TestCase
+         ));
+     }
+ 
++    // The index that lists one spotter's spots by date, after updateSchema
++    public function testSpotterDateIndexExists()
++    {
++        $this->assertTrue(static::struct($this->db())->compareIndex(
++            'idx_spots_5',
++            '',
++            'spots',
++            ['spotterid', 'reversestamp']
++        ));
++    }
++
+     public function testOldestAndNewestSpot()
+     {
+         $dao = $this->spotDao($this->db());
+-- 
+2.43.0
+

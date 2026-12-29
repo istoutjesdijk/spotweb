@@ -168,6 +168,14 @@ a `git format-patch` of one commit on upstream Spotweb, with its own PHPUnit tes
 `docs/nntp-fallback-servers.md`. It can go to spotweb/spotweb as a pull request as it is; once
 merged there, the patch can be dropped.
 
+## Faster spot list per spotter
+
+Opening all spots of one spotter, sorted by date, read and sorted every spot of that spotter to
+show a single page. `patches/0002-Speed-up-the-spot-list-of-one-spotter.patch` adds the date to
+the `idx_spots_5` index and changes the blacklist join so MariaDB can use it. The index is rebuilt
+once, at the first start of an image with this patch; on a large database that takes up to a
+minute. This patch is also written as an upstream contribution.
+
 ## Data and backups
 
 - Standalone: back up the `spotweb-db` volume (the database holds all spots, comments and
